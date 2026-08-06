@@ -64,6 +64,7 @@ from torch._inductor.kernel.gemm_epilogue import (
     GemmReductionPlan,
     iter_fx_node_inputs,
     NormalizedGetItem,
+    NormalizedNVFP4Pack,
     NormalizedPrepareSoftmax,
     NormalizedReduction,
     NormalizedSelect,
@@ -78,6 +79,7 @@ from torch._inductor.kernel.gemm_epilogue_codegen import (
 )
 from torch._inductor.kernel.gemm_epilogue_utils import (
     guarded_int,
+    statically_known_equal,
     statically_known_shape_equal,
 )
 from torch._inductor.virtualized import V
@@ -282,7 +284,12 @@ def match_output_contraction_use(
     gemm_shape: tuple[Any, ...] | None,
     local_reduce: FlexGemmLocalReduceAnalysis,
 ) -> OutputContractionUse | None:
-    """Match one supported use of grouped GEMM values in the main output."""
+    """Match one supported use of grouped GEMM values in the main output.
+
+    The current spellings are ``split(...)[i]`` for chunked groups,
+    ``view(...).select(..., i)`` for interleaved or chunked groups, and
+    ``nvfp4_pack(view(...))`` for two interleaved group values.
+    """
     if gemm_shape is None:
         return None
     normalized = local_reduce.graph.normalized_nodes.get(node)
@@ -314,6 +321,30 @@ def match_output_contraction_use(
             chunked=True,
             group_indices=(normalized.index,),
             layout_node=split,
+        )
+
+    if isinstance(normalized, NormalizedNVFP4Pack):
+        grouped = normalized.source
+        view_normalized = local_reduce.graph.normalized_nodes.get(grouped)
+        shape = tensor_meta_shape(grouped)
+        group = 2
+        if (
+            not isinstance(view_normalized, NormalizedView)
+            or shape is None
+            or len(shape) != 3
+            or not statically_known_equal(shape[-1], group)
+            or not statically_known_shape_equal(
+                (shape[0], shape[1] * group), gemm_shape
+            )
+            or not local_reduce.graph.depends_on(view_normalized.source, gemm)
+        ):
+            return None
+        return OutputContractionUse(
+            source=view_normalized.source,
+            group=group,
+            chunked=False,
+            group_indices=tuple(range(group)),
+            layout_node=grouped,
         )
 
     if not isinstance(normalized, NormalizedSelect):
@@ -969,6 +1000,7 @@ class FlexGemmEpilogueEmitter:
             ")\n"
             "from torch._inductor.kernel.flex_gemm.quant_intrinsics import (\n"
             "    mx_e8m0_scale_intrinsic,\n"
+            "    nvfp4_pack_intrinsic,\n"
             ")\n\n"
             f"{local_reduce_source}"
             f"@cute.jit\ndef {name}({epilogue_params}):\n"
