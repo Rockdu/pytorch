@@ -237,7 +237,6 @@ class FSDPParam:
         self.post_forward_mesh_info = post_forward_mesh_info
         # pyrefly: ignore [read-only]
         self.device = device
-        self._param_dtype_override = param_dtype_override
         effective_param_dtype = (
             param_dtype_override
             if param_dtype_override is not None
@@ -451,12 +450,10 @@ class FSDPParam:
         )
 
     def init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy):
-        param_dtype = (
-            self._param_dtype_override
-            if self._param_dtype_override is not None
-            else mp_policy.param_dtype
+        param_dtype, reduce_dtype = (
+            self.mp_policy.param_dtype,
+            self.mp_policy.reduce_dtype,
         )
-        reduce_dtype = mp_policy.reduce_dtype
         self.orig_dtype = self.sharded_param.dtype
         # Clamp `reduce_dtype` to `None` if no casting is required: since
         # gradients are computed in `param_dtype`, if `reduce_dtype` matches,
