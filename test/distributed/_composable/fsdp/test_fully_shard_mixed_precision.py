@@ -59,6 +59,68 @@ class _MixedParamDtypeModel(nn.Module):
         )
 
 
+class _DtypeProbe(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(8))
+        self.bias = nn.Parameter(torch.randn(8))
+        self.seen_param_dtypes: tuple[torch.dtype, torch.dtype] | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen_param_dtypes = (self.weight.dtype, self.bias.dtype)
+        return x * self.weight + self.bias.to(x.dtype)
+
+
+class _DtypeProbeStack(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(_DtypeProbe() for _ in range(3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return sum(layer(x) for layer in self.layers)
+
+
+class _SharedAliasModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = nn.Module()
+        self.second = nn.Module()
+        shared_param = nn.Parameter(torch.randn(8, device=device_type))
+        self.first.register_parameter("weight", shared_param)
+        self.second.register_parameter("weight", shared_param)
+
+
+class _FP32LayerNorm(nn.LayerNorm):
+    def __init__(self, normalized_shape: int) -> None:
+        super().__init__(normalized_shape)
+        self.seen_param_dtypes: tuple[torch.dtype, torch.dtype] | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen_param_dtypes = (self.weight.dtype, self.bias.dtype)
+        return super().forward(x.float()).to(x.dtype)
+
+
+class _NestedNormBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.norm = _FP32LayerNorm(17)
+        self.proj = nn.Linear(17, 17)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(self.norm(x))
+
+
+class _TwoBlockNestedNormModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(_NestedNormBlock() for _ in range(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+
 class TestFullyShardMixedPrecisionTraining(FSDPTest):
     @property
     def world_size(self) -> int:
@@ -363,21 +425,116 @@ class TestFullyShardMixedPrecisionTraining(FSDPTest):
         ):
             fully_shard(model, mp_policy=mp_policy)
 
+    def _run_two_block_nested_norm_case(
+        self, group_norms: bool
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        torch.manual_seed(1234)
+        model = _TwoBlockNestedNormModel().to(device_type)
+        bf16_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+        )
+        if group_norms:
+            fully_shard(
+                [block.norm for block in model.blocks],
+                mp_policy=MixedPrecisionPolicy(
+                    param_dtype=torch.bfloat16,
+                    reduce_dtype=torch.float32,
+                    cast_forward_inputs=False,
+                    param_dtype_map={
+                        "weight": torch.float32,
+                        "bias": torch.float32,
+                    },
+                ),
+            )
+        else:
+            fp32_policy = MixedPrecisionPolicy(
+                param_dtype=torch.float32,
+                reduce_dtype=torch.float32,
+                cast_forward_inputs=False,
+            )
+            for block in model.blocks:
+                fully_shard(block.norm, mp_policy=fp32_policy)
+        for block in model.blocks:
+            fully_shard(block, mp_policy=bf16_policy)
+        fully_shard(model, mp_policy=bf16_policy)
+
+        torch.manual_seed(5678)
+        output = model(torch.randn(3, 17, device=device_type))
+        output.float().square().sum().backward()
+        for block in model.blocks:
+            self.assertEqual(
+                block.norm.seen_param_dtypes, (torch.float32, torch.float32)
+            )
+        grads = {}
+        for name, param in model.named_parameters():
+            self.assertIsNotNone(param.grad)
+            grads[name] = param.grad.full_tensor().detach().clone()
+        return output.detach().clone(), grads
+
     @skip_if_lt_x_gpu(2)
-    def test_param_dtype_map_rejects_ambiguous_fqn(self):
-        modules = [
-            nn.Linear(8, 8).to(device_type),
-            nn.Linear(8, 8).to(device_type),
-        ]
+    def test_param_dtype_map_duplicate_fqn_broadcasts(self):
+        model = _DtypeProbeStack().to(device_type)
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16,
             reduce_dtype=torch.float32,
-            param_dtype_map={"weight": torch.float32},
+            param_dtype_map={
+                "weight": torch.float32,
+                "bias": torch.bfloat16,
+            },
+        )
+        fully_shard(list(model.layers), mp_policy=mp_policy)
+        fully_shard(model)
+        output = model(torch.randn(2, 8, device=device_type))
+        output.sum().backward()
+        for module in model.layers:
+            self.assertEqual(
+                module.seen_param_dtypes, (torch.float32, torch.bfloat16)
+            )
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_grouped_layer_norm_wrap(self):
+        reference_output, reference_grads = self._run_two_block_nested_norm_case(False)
+        grouped_output, grouped_grads = self._run_two_block_nested_norm_case(True)
+        self.assertEqual(grouped_output, reference_output, rtol=0, atol=0)
+        self.assertEqual(grouped_grads.keys(), reference_grads.keys())
+        for name in grouped_grads:
+            self.assertEqual(
+                grouped_grads[name],
+                reference_grads[name],
+                rtol=0,
+                atol=0,
+                msg=f"Gradient mismatch for {name}",
+            )
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_shared_aliases_same_dtype(self):
+        model = _SharedAliasModel()
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            param_dtype_map={
+                "first.weight": torch.float32,
+                "second.weight": torch.float32,
+            },
+        )
+        fully_shard(model, mp_policy=mp_policy)
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_rejects_shared_alias_dtype_conflict(self):
+        model = _SharedAliasModel()
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            param_dtype_map={
+                "first.weight": torch.float32,
+                "second.weight": torch.bfloat16,
+            },
         )
         with self.assertRaisesRegex(
-            ValueError, "param_dtype_map FQN 'weight' is ambiguous"
+            ValueError, "conflicting dtypes to shared parameter aliases"
         ):
-            fully_shard(modules, mp_policy=mp_policy)
+            fully_shard(model, mp_policy=mp_policy)
 
     @skip_if_lt_x_gpu(2)
     def test_param_dtype_map_requires_reduce_dtype(self):
@@ -454,6 +611,24 @@ class TestFullyShardMixedPrecisionTraining(FSDPTest):
             self.assertEqual(
                 param.grad.full_tensor(), ref_param.grad.to(torch.float32)
             )
+
+    @skip_if_lt_x_gpu(2)
+    def test_mixed_reduce_scatter_copy_in_with_empty_grad(self):
+        from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
+            foreach_reduce_scatter_copy_in,
+        )
+
+        empty_grad = torch.empty((0, 2), device=device_type, dtype=torch.bfloat16)
+        fp32_grad = torch.arange(
+            6, device=device_type, dtype=torch.float32
+        ).reshape(2, 3)
+        output = torch.empty(6, device=device_type, dtype=torch.float32)
+        foreach_reduce_scatter_copy_in(
+            [empty_grad, fp32_grad],
+            output,
+            world_size=2,
+        )
+        self.assertEqual(output.view(2, -1), fp32_grad)
 
     @skip_if_lt_x_gpu(2)
     def test_grad_acc_with_reduce_dtype(self):

@@ -710,7 +710,8 @@ def foreach_reduce_scatter_copy_in(
         output_offset += padded_chunk_numel
 
     for destinations, sources in copy_infos.values():
-        torch._foreach_copy_(destinations, sources)
+        if destinations:
+            torch._foreach_copy_(destinations, sources)
     if padding_views:
         torch._foreach_zero_(padding_views)
 

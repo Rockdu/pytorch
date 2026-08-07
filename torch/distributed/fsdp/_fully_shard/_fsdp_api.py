@@ -48,8 +48,10 @@ class MixedPrecisionPolicy:
         param_dtype_map (Optional[Mapping[str, torch.dtype]]): This specifies
             per-parameter overrides for ``param_dtype``, keyed by parameter FQN
             relative to the module passed to :func:`fully_shard`. FQNs not in
-            the mapping use ``param_dtype``. An FQN must identify a unique
-            parameter if multiple modules are passed. (Default: ``None``)
+            the mapping use ``param_dtype``. If multiple modules are passed,
+            an FQN applies to every matching managed parameter. Conflicting
+            dtypes for aliases of the same parameter are not allowed. (Default:
+            ``None``)
     """
 
     param_dtype: torch.dtype | None = None
