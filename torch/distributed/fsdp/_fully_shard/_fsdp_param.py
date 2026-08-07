@@ -2,7 +2,7 @@
 import inspect
 import itertools
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import auto, Enum
 from typing import Any, cast
 
@@ -230,13 +230,28 @@ class FSDPParam:
         shard_placement_fn: Callable[[nn.Parameter], Shard | None] | None,
         mp_policy: MixedPrecisionPolicy,
         offload_policy: OffloadPolicy,
+        param_dtype_override: torch.dtype | None,
     ):
         self._module_info: ParamModuleInfo = module_info
         self.mesh_info = mesh_info
         self.post_forward_mesh_info = post_forward_mesh_info
         # pyrefly: ignore [read-only]
         self.device = device
-        self.mp_policy = mp_policy
+        self._param_dtype_override = param_dtype_override
+        effective_param_dtype = (
+            param_dtype_override
+            if param_dtype_override is not None
+            else mp_policy.param_dtype
+        )
+        self.mp_policy = (
+            replace(
+                mp_policy,
+                param_dtype=effective_param_dtype,
+                param_dtype_map=None,
+            )
+            if mp_policy.param_dtype_map
+            else mp_policy
+        )
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
         self.pin_memory = (
             self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory
@@ -436,12 +451,18 @@ class FSDPParam:
         )
 
     def init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy):
-        param_dtype, reduce_dtype = (mp_policy.param_dtype, mp_policy.reduce_dtype)
+        param_dtype = (
+            self._param_dtype_override
+            if self._param_dtype_override is not None
+            else mp_policy.param_dtype
+        )
+        reduce_dtype = mp_policy.reduce_dtype
         self.orig_dtype = self.sharded_param.dtype
         # Clamp `reduce_dtype` to `None` if no casting is required: since
         # gradients are computed in `param_dtype`, if `reduce_dtype` matches,
         # then we do not need extra casting
-        if reduce_dtype == param_dtype:
+        # Per-parameter mixed dtypes require one explicit group reduce dtype.
+        if not mp_policy.param_dtype_map and reduce_dtype == param_dtype:
             reduce_dtype = None
         # Clamp `param_dtype` to `None` if no casting is required
         if param_dtype == self.orig_dtype:

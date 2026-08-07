@@ -134,9 +134,21 @@ class FSDPParamGroup:
         shard_placement_fn: Callable[[nn.Parameter], Shard | None] | None,
         mp_policy: MixedPrecisionPolicy,
         offload_policy: OffloadPolicy,
+        param_dtype_map: dict[nn.Parameter, torch.dtype] | None = None,
     ):
         self.modules = modules  # permit ref cycle because 1:1 lifetime
         param_module_infos = _get_param_module_infos(params, modules)
+        param_dtype_map = param_dtype_map or {}
+        if param_dtype_map:
+            effective_dtypes = {
+                param_dtype_map.get(param, mp_policy.param_dtype) or param.dtype
+                for param in params
+                if param.requires_grad
+            }
+            if len(effective_dtypes) > 1 and mp_policy.reduce_dtype is None:
+                raise ValueError(
+                    "Mixed parameter dtypes require an explicit reduce_dtype"
+                )
 
         self.fsdp_params = [
             FSDPParam(
@@ -148,6 +160,7 @@ class FSDPParamGroup:
                 shard_placement_fn,
                 mp_policy,
                 offload_policy,
+                param_dtype_map.get(param),
             )
             for param, module_info in zip(params, param_module_infos)
         ]

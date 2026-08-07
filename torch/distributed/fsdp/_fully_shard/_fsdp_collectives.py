@@ -308,35 +308,38 @@ def _get_param_all_gather_inputs(
         )
 
     param_all_gather_inputs: list[list[torch.Tensor]] = [[] for _ in fsdp_params]
-    foreach_copy_indices: list[int] = []
-    foreach_copy_inputs: list[torch.Tensor] = []
-    foreach_copy_input_numels: list[int] = []
+    foreach_copy_infos: dict[
+        torch.dtype, tuple[list[int], list[torch.Tensor], list[int]]
+    ] = {}
 
     # 1st pass: for foreach-copy parameters, get inputs and metadata for the
     # foreach copy, and for the others, actually get their all-gather inputs
     for i, fsdp_param in enumerate(fsdp_params):
         if use_foreach_copy(fsdp_param):
-            foreach_copy_indices.append(i)
+            param_dtype = cast(torch.dtype, fsdp_param.param_dtype)
+            indices, inputs, input_numels = foreach_copy_infos.setdefault(
+                param_dtype, ([], [], [])
+            )
+            indices.append(i)
             all_gather_input = (
                 fsdp_param._sharded_param_data
                 if fsdp_param.sharded_state == ShardedState.SHARDED
                 else cast(torch.Tensor, fsdp_param._sharded_post_forward_param_data)
             )
-            foreach_copy_inputs.append(all_gather_input)
-            foreach_copy_input_numels.append(all_gather_input.numel())
+            inputs.append(all_gather_input)
+            input_numels.append(all_gather_input.numel())
         else:
             param_all_gather_inputs[i] = fsdp_param.all_gather_inputs
 
     # 2nd pass: use foreach copy to compute the remaining all-gather inputs
-    if foreach_copy_inputs:
-        fsdp_param_0 = fsdp_params[foreach_copy_indices[0]]
-        param_dtype, device = fsdp_param_0.param_dtype, fsdp_param_0.device
+    for param_dtype, (indices, inputs, input_numels) in foreach_copy_infos.items():
+        device = fsdp_params[indices[0]].device
         flat_foreach_copy_input = torch.empty(
-            (sum(foreach_copy_input_numels),), device=device, dtype=param_dtype
+            (sum(input_numels),), device=device, dtype=param_dtype
         )
-        splits = torch.split(flat_foreach_copy_input, foreach_copy_input_numels)
-        torch._foreach_copy_(splits, foreach_copy_inputs)
-        for i, split in zip(foreach_copy_indices, splits):
+        splits = torch.split(flat_foreach_copy_input, input_numels)
+        torch._foreach_copy_(splits, inputs)
+        for i, split in zip(indices, splits):
             param_all_gather_inputs[i] = [split]
 
     return param_all_gather_inputs
@@ -475,14 +478,12 @@ def foreach_reduce(
     """
 
     grad_dtypes = {grad.dtype for grad in unsharded_grads}
-    if len(grad_dtypes) != 1:
-        # Check this at runtime since it could be a real runtime error if e.g.
-        # fp8 weights do not produce the correct higher precision gradients
+    if reduce_dtype is None and len(grad_dtypes) != 1:
         _raise_assert_with_print(
-            f"FSDP reduce-scatter expects uniform gradient dtype but got {grad_dtypes}"
+            "FSDP reduce-scatter requires an explicit reduce dtype for mixed "
+            f"gradient dtypes but got {grad_dtypes}"
         )
-    grad_dtype = unsharded_grads[0].dtype
-    reduce_dtype = reduce_dtype or grad_dtype
+    reduce_dtype = reduce_dtype or unsharded_grads[0].dtype
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
         _get_gradient_divide_factors(
             reduce_scatter_group,
@@ -670,9 +671,48 @@ def foreach_reduce_scatter_copy_in(
     world_size: int,
 ) -> None:
     reduce_scatter_input = reduce_scatter_input.view(world_size, -1)
-    torch.ops.fsdp.chunk_cat(
-        unsharded_grads, dim=0, num_chunks=world_size, out=reduce_scatter_input
-    )
+    if len({grad.dtype for grad in unsharded_grads}) == 1:
+        torch.ops.fsdp.chunk_cat(
+            unsharded_grads, dim=0, num_chunks=world_size, out=reduce_scatter_input
+        )
+        return
+
+    # Pack each parameter's padded rank chunks directly into the rank-major
+    # reduce-scatter input, grouping by source dtype to batch cast-and-copy
+    # without an intermediate buffer.
+    copy_infos: dict[
+        torch.dtype, tuple[list[torch.Tensor], list[torch.Tensor]]
+    ] = {}
+    padding_views: list[torch.Tensor] = []
+    output_offset = 0
+    for grad in unsharded_grads:
+        chunk_size = math.ceil(grad.size(0) / world_size)
+        trailing_numel = math.prod(grad.shape[1:])
+        padded_chunk_numel = chunk_size * trailing_numel
+        destinations, sources = copy_infos.setdefault(grad.dtype, ([], []))
+        for rank in range(world_size):
+            destination = reduce_scatter_input[rank].narrow(
+                0, output_offset, padded_chunk_numel
+            )
+            start = rank * chunk_size
+            length = min(chunk_size, max(grad.size(0) - start, 0))
+            if length > 0:
+                source = grad.narrow(0, start, length).reshape(-1)
+                destinations.append(destination.narrow(0, 0, source.numel()))
+                sources.append(source)
+            if length < chunk_size:
+                padding_start = length * trailing_numel
+                padding_views.append(
+                    destination.narrow(
+                        0, padding_start, padded_chunk_numel - padding_start
+                    )
+                )
+        output_offset += padded_chunk_numel
+
+    for destinations, sources in copy_infos.values():
+        torch._foreach_copy_(destinations, sources)
+    if padding_views:
+        torch._foreach_zero_(padding_views)
 
 
 def _get_all_gather_input_metadatas(

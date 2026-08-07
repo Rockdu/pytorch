@@ -38,6 +38,27 @@ from torch.testing._internal.common_utils import (
 device_type = torch.device(get_devtype())
 
 
+class _MixedParamDtypeModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.low_precision = nn.Linear(8, 15)
+        self.full_precision = nn.Linear(8, 15)
+        self.seen_param_dtypes: tuple[torch.dtype, torch.dtype] | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen_param_dtypes = (
+            self.low_precision.weight.dtype,
+            self.full_precision.weight.dtype,
+        )
+        low_precision_output = self.low_precision(x)
+        full_precision_output = self.full_precision(
+            x.to(self.full_precision.weight.dtype)
+        )
+        return low_precision_output + full_precision_output.to(
+            low_precision_output.dtype
+        )
+
+
 class TestFullyShardMixedPrecisionTraining(FSDPTest):
     @property
     def world_size(self) -> int:
@@ -293,6 +314,146 @@ class TestFullyShardMixedPrecisionTraining(FSDPTest):
 
             self.assertEqual(fsdp_loss, ref_loss)
             check_sharded_parity(self, ref_model, model)
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map(self):
+        torch.manual_seed(42)
+        model = _MixedParamDtypeModel().to(device_type)
+        ref_model = copy.deepcopy(model)
+        ref_model.low_precision.to(torch.bfloat16)
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            param_dtype_map={
+                "full_precision.weight": torch.float32,
+                "full_precision.bias": torch.float32,
+            },
+        )
+        fully_shard(model, mp_policy=mp_policy)
+
+        torch.manual_seed(43)
+        inp = torch.randn(4, 8, device=device_type)
+        output = model(inp)
+        ref_output = ref_model(inp.to(torch.bfloat16))
+        self.assertEqual(output, ref_output)
+        self.assertEqual(
+            model.seen_param_dtypes, (torch.bfloat16, torch.float32)
+        )
+        output.sum().backward()
+        ref_output.sum().backward()
+
+        for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+            self.assertIsNotNone(param.grad)
+            self.assertIsNotNone(ref_param.grad)
+            self.assertEqual(param.grad.dtype, torch.float32)
+            self.assertEqual(
+                param.grad.full_tensor(), ref_param.grad.to(torch.float32)
+            )
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_validation(self):
+        model = _MixedParamDtypeModel().to(device_type)
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            param_dtype_map={"missing.weight": torch.float32},
+        )
+        with self.assertRaisesRegex(
+            ValueError, "param_dtype_map contains FQNs.*missing.weight"
+        ):
+            fully_shard(model, mp_policy=mp_policy)
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_rejects_ambiguous_fqn(self):
+        modules = [
+            nn.Linear(8, 8).to(device_type),
+            nn.Linear(8, 8).to(device_type),
+        ]
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            param_dtype_map={"weight": torch.float32},
+        )
+        with self.assertRaisesRegex(
+            ValueError, "param_dtype_map FQN 'weight' is ambiguous"
+        ):
+            fully_shard(modules, mp_policy=mp_policy)
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_requires_reduce_dtype(self):
+        model = _MixedParamDtypeModel().to(device_type)
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            param_dtype_map={
+                "full_precision.weight": torch.float32,
+                "full_precision.bias": torch.float32,
+            },
+        )
+        with self.assertRaisesRegex(
+            ValueError, "Mixed parameter dtypes require an explicit reduce_dtype"
+        ):
+            fully_shard(model, mp_policy=mp_policy)
+
+    @skip_if_lt_x_gpu(2)
+    def test_empty_param_dtype_map(self):
+        torch.manual_seed(44)
+        model = _MixedParamDtypeModel().to(device_type)
+        ref_model = copy.deepcopy(model).to(torch.bfloat16)
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            param_dtype_map={},
+        )
+        fully_shard(model, mp_policy=mp_policy)
+
+        inp = torch.randn(4, 8, device=device_type)
+        output = model(inp)
+        ref_output = ref_model(inp.to(torch.bfloat16))
+        self.assertEqual(output, ref_output)
+        self.assertEqual(
+            model.seen_param_dtypes, (torch.bfloat16, torch.bfloat16)
+        )
+        output.sum().backward()
+        ref_output.sum().backward()
+        for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+            self.assertIsNotNone(param.grad)
+            self.assertIsNotNone(ref_param.grad)
+            self.assertEqual(
+                param.grad.full_tensor(), ref_param.grad.to(torch.float32)
+            )
+
+    @skip_if_lt_x_gpu(2)
+    def test_param_dtype_map_with_frozen_fp32_parameters(self):
+        torch.manual_seed(45)
+        model = _MixedParamDtypeModel().to(device_type)
+        model.full_precision.requires_grad_(False)
+        ref_model = copy.deepcopy(model)
+        ref_model.low_precision.to(torch.bfloat16)
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            param_dtype_map={
+                "full_precision.weight": torch.float32,
+                "full_precision.bias": torch.float32,
+            },
+        )
+        fully_shard(model, mp_policy=mp_policy)
+
+        inp = torch.randn(4, 8, device=device_type)
+        output = model(inp)
+        ref_output = ref_model(inp.to(torch.bfloat16))
+        self.assertEqual(output, ref_output)
+        output.sum().backward()
+        ref_output.sum().backward()
+        self.assertIsNone(model.full_precision.weight.grad)
+        self.assertIsNone(model.full_precision.bias.grad)
+        for param, ref_param in zip(
+            model.low_precision.parameters(), ref_model.low_precision.parameters()
+        ):
+            self.assertIsNotNone(param.grad)
+            self.assertIsNotNone(ref_param.grad)
+            self.assertEqual(
+                param.grad.full_tensor(), ref_param.grad.to(torch.float32)
+            )
 
     @skip_if_lt_x_gpu(2)
     def test_grad_acc_with_reduce_dtype(self):

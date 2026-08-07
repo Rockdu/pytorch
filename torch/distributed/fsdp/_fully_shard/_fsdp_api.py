@@ -1,6 +1,6 @@
 # mypy: allow-untyped-defs
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Union
 
@@ -45,12 +45,18 @@ class MixedPrecisionPolicy:
             precision policies. (Default: ``None``)
         cast_forward_inputs (bool): This specifies whether FSDP should cast the
             forward's floating-point input tensors to ``param_dtype`` or not.
+        param_dtype_map (Optional[Mapping[str, torch.dtype]]): This specifies
+            per-parameter overrides for ``param_dtype``, keyed by parameter FQN
+            relative to the module passed to :func:`fully_shard`. FQNs not in
+            the mapping use ``param_dtype``. An FQN must identify a unique
+            parameter if multiple modules are passed. (Default: ``None``)
     """
 
     param_dtype: torch.dtype | None = None
     reduce_dtype: torch.dtype | None = None
     output_dtype: torch.dtype | None = None
     cast_forward_inputs: bool = True
+    param_dtype_map: Mapping[str, torch.dtype] | None = None
 
 
 class Comm(ABC):
